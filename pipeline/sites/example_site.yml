@@ -1,22 +1,25 @@
-# Site file for pipeline/run_mvp.py. Copy to <root>/sites/<name>.yml and edit.
+# Site file for pipeline/run_mvp.py. Copy to <root>/sites/<name>.yml on the server and edit.
+# Real site files hold server addresses: keep them on the server, not in the repo.
 # One file per site; run_mvp.py processes every enabled site in <root>/sites/.
+# Each day is processed in one go (doas, then pyplis) once it has finished recording.
 
 name: reventador              # used for folder names under results/, state/, logs/
 enabled: true
 
 source:
-  # Where the Pi stores data: one folder per day with hour sub-folders (00..23).
+  # Where the data is: one folder per day, files in hour sub-folders (00..23).
+  # A local source also accepts files directly in the day folder.
   # Placeholders: {date} = YYYY-MM-DD, {yyyy}, {mm}, {dd}
   type: ssh                   # "ssh" (copy from the Pi with rsync) or "local" (folder on this machine)
-  host: pi@100.81.73.88
-  day_path: /mnt/pycam/data/{date}/{yyyy}/{mm}/{dd}
+  host: pi@<pi-address>       # the Pi's address, e.g. its Tailscale IP
+  day_path: /home/pi/pycam/Images/{yyyy}/{mm}/{dd}
   bwlimit_kbps: 2000          # rsync bandwidth limit in KB/s; remove for no limit
-  timeout_s: 3600
+  timeout_s: 14400            # a whole day (1.7 GB) took 41 min on 2026-11-30; longer days need more
 
 # Processing config (same format as a PyCam process config). Relative paths are resolved
 # like PyCam does: first against the code folder, then against this template's folder.
-# img_dir, spec_dir and transfer_dir are replaced by the hour's working folder.
-template: /root/pycam_mvp/sites/reventador_template.yml
+# img_dir, spec_dir and transfer_dir are replaced by the day's working folder.
+template: /path/to/pipeline_root/sites/reventador_template.yml
 
 # Optional: values that override the template for pipeline runs
 overrides:
@@ -24,18 +27,28 @@ overrides:
   # headless run. 500 x 5 s frame gap = 41.7 min for Reventador's 40 min (frame gap unverified).
   img_buff_size: 500
 
-extensions: [.png, .npy]      # files copied per hour (the Pi's .json sidecars are not copied; whether PyCam needs them is unchecked)
-min_minutes: 45               # hours with less data are marked .skipped. 35 was found for Lascar's
-                              # 30-min settings; Reventador uses 40, so 45 until a shorter chunk is tested
-grace_minutes: 10             # wait this long after the hour ends before processing it
-lookback_days: 1              # 1 = today only (UTC); 2 adds yesterday (a full backfill, about 6 GB)
-max_hours_per_run: 1          # hours processed per run; cron catches up over later runs
+extensions: [.png, .npy]      # files copied (the Pi's .json sidecars are not copied; whether PyCam needs them is unchecked)
+
+# When is a day finished? Its newest file must be older than quiet_minutes. For today, the
+# clock must also be past ready_after_utc (optional), so a gap in the middle of the day
+# (e.g. the Pi restarting) does not start processing early. File times are taken as UTC.
+quiet_minutes: 60
+ready_after_utc: "17:15"      # Reventador records about 11:30 to 17:00 UTC
+
+min_minutes: 45               # days with less data are marked .skipped (calibration needs 40 min)
+lookback_days: 3              # today and the 2 days before; the Pi keeps about 5 days
+min_free_gb: 10               # don't start if the disk has less free space than this
 web_prefix: reventador        # web/<web_prefix>_data_<date>.json and <web_prefix>_dates.json
 
-# Optional: the folder the website reads from. When set, every updated day is copied there and
+# Optional: kill PyCam if it uses more memory than this, so the rest of the server keeps
+# running (needs systemd-run, run as root). A whole day peaked at 5.4 GB on 2026-11-30.
+# memory_max: 6800M
+
+# Optional: the folder the website reads from. When set, every processed day is copied there and
 # its date added to the website's <web_prefix>_dates.json (existing dates are kept, nothing is
 # deleted, and the original date list is backed up to <root>/backup/ before the first change).
-# publish_dir: /srv/volcano/reventador/web
+# A failed publish is tried again on the next run.
+# publish_dir: /path/to/website/data
 
 # Optional environment variables for the PyCam runs, e.g. to force the OpenBLAS kernel
 # env:

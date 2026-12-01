@@ -1,9 +1,14 @@
 """
 Where the raw data for a site comes from.
 
-The Pi stores one folder per day with one sub-folder per hour (00 to 23). Both sources
-below work with that layout: LocalSource reads a folder on this machine (used for
-testing), SshSource reads the Pi over SSH and copies with rsync.
+The Pi stores one folder per day with one sub-folder per hour (00 to 23). The pipeline
+processes a whole day at once, so both sources below list and copy every hour of a day
+into one flat folder (PyCam does not look inside sub-folders).
+
+LocalSource reads a folder on this machine (archive data, testing). It accepts files in
+hour sub-folders and files directly in the day folder.
+SshSource reads the Pi over SSH and copies with rsync. It looks in every sub-folder of the
+day folder (on the Pi these are only the hour folders) and not at files directly in it.
 """
 import re
 import shutil
@@ -38,22 +43,31 @@ class LocalSource:
         """Nothing to check for a local folder."""
         return None
 
-    def list_hours(self, date):
+    def _day_files(self, date):
+        """All files of one day: those directly in the day folder and those in hour sub-folders."""
         folder = Path(day_folder(self.day_path, date))
         if not folder.is_dir():
             return []
-        hours = [p.name for p in folder.iterdir() if p.is_dir() and is_hour_name(p.name)]
-        return sorted(hours)
-
-    def list_files(self, date, hour):
-        folder = Path(day_folder(self.day_path, date)) / hour
-        return sorted(p.name for p in folder.iterdir() if p.is_file())
-
-    def fetch(self, date, hour, dest, extensions):
-        folder = Path(day_folder(self.day_path, date)) / hour
+        files = []
         for path in folder.iterdir():
-            if path.is_file() and path.suffix.lower() in extensions:
-                shutil.copy2(path, dest / path.name)
+            if path.is_file():
+                files.append(path)
+            elif path.is_dir() and is_hour_name(path.name):
+                files.extend(p for p in path.iterdir() if p.is_file())
+        return files
+
+    def list_day_files(self, date):
+        return sorted(p.name for p in self._day_files(date))
+
+    def fetch_day(self, date, dest, extensions):
+        for path in self._day_files(date):
+            if path.suffix.lower() not in extensions:
+                continue
+            target = dest / path.name
+            # Skip files already copied by an earlier, interrupted run
+            if target.exists() and target.stat().st_size == path.stat().st_size:
+                continue
+            shutil.copy2(path, target)
 
 
 class SshSource:
@@ -61,7 +75,7 @@ class SshSource:
         self.host = settings['host']
         self.day_path = settings['day_path']
         self.bwlimit = settings.get('bwlimit_kbps')
-        self.timeout = settings.get('timeout_s', 3600)
+        self.timeout = settings.get('timeout_s', 4 * 60 * 60)
 
     def describe(self):
         return f"{self.host}:{self.day_path}"
@@ -69,7 +83,7 @@ class SshSource:
     def _ssh(self, command):
         cmd = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=30', self.host, command]
         try:
-            return subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            return subprocess.run(cmd, capture_output=True, text=True, timeout=300)
         except subprocess.TimeoutExpired:
             raise SourceError(f"ssh to {self.host} timed out")
 
@@ -82,24 +96,20 @@ class SshSource:
             return f"rsync is not installed on {self.host}"
         return None
 
-    def _ls(self, folder):
-        # ls returns 2 when the folder doesn't exist, which just means "no data yet"
-        result = self._ssh(f"ls -1 '{folder}'")
-        if result.returncode == 2:
-            return []
+    def list_day_files(self, date):
+        """Names of the files in the day's hour sub-folders. A missing day folder gives an empty list."""
+        folder = day_folder(self.day_path, date)
+        command = (f"if [ -d '{folder}' ]; then "
+                   f"find '{folder}' -mindepth 2 -maxdepth 2 -type f -printf '%f\\n'; fi")
+        result = self._ssh(command)
         if result.returncode != 0:
             raise SourceError(f"listing {folder} failed: {result.stderr.strip()}")
-        return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+        return sorted(line.strip() for line in result.stdout.splitlines() if line.strip())
 
-    def list_hours(self, date):
-        names = self._ls(day_folder(self.day_path, date))
-        return sorted(name for name in names if is_hour_name(name))
-
-    def list_files(self, date, hour):
-        return self._ls(f"{day_folder(self.day_path, date)}/{hour}")
-
-    def fetch(self, date, hour, dest, extensions):
-        remote = f"{self.host}:{day_folder(self.day_path, date)}/{hour}/"
+    def fetch_day(self, date, dest, extensions):
+        """Copy every hour sub-folder of the day into dest. rsync carries on where an earlier copy stopped."""
+        # The */ is expanded on the Pi, so the files of all hour folders land in one folder here
+        remote = f"{self.host}:{day_folder(self.day_path, date)}/*/"
         cmd = ['rsync', '-a', '--partial', '-e', 'ssh -o BatchMode=yes -o ConnectTimeout=30']
         if self.bwlimit:
             cmd.append(f'--bwlimit={self.bwlimit}')

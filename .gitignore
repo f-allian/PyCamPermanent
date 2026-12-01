@@ -202,3 +202,8 @@ pycam/scripts/clouduploaders/test/
 pycam/conf/cam_geom/reventador_camera.txt
 
 pycam/tests/test_data/**/Processed_spec_*/
+# Pipeline: real site files and server settings hold server addresses; only the example is committed
+pipeline/sites/*.yml
+!pipeline/sites/example_site.yml
+server.env
+
