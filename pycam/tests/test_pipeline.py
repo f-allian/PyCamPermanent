@@ -928,3 +928,23 @@ def test_load_sites_ignores_templates_and_disabled_sites(tmp_path):
 
     assert [s['name'] for s in run_mvp.load_sites(tmp_path, None)] == ['a']
     assert run_mvp.load_sites(tmp_path, 'other') == []
+
+
+# Peak memory
+
+class FakeResource:
+    RUSAGE_CHILDREN = -1
+
+    @staticmethod
+    def getrusage(who):
+        return argparse.Namespace(ru_maxrss=5662310)   # kilobytes, as on Linux
+
+
+def test_peak_memory_is_in_gb(monkeypatch):
+    monkeypatch.setattr(run_mvp, 'resource', FakeResource)
+    assert run_mvp.peak_child_memory_gb() == 5.4
+
+
+def test_peak_memory_is_none_without_resource(monkeypatch):
+    monkeypatch.setattr(run_mvp, 'resource', None)
+    assert run_mvp.peak_child_memory_gb() is None

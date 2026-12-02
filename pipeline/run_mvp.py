@@ -56,6 +56,11 @@ from pathlib import Path
 import pandas as pd
 import yaml
 
+try:
+    import resource   # Linux only; used for the peak memory of the PyCam runs
+except ImportError:
+    resource = None
+
 from sources import SourceError, hour_names, make_source
 from web_data import build_day, publish_day, write_day
 
@@ -269,6 +274,18 @@ def run_pycam(args, code_dir, env, log_file, step, memory_max=None):
         raise ProcessingError(f"{step} exited with code {result.returncode} (see log)")
 
 
+def peak_child_memory_gb():
+    """
+    Peak memory in GB of the biggest finished child process (in practice the PyCam doas or
+    pyplis run), to see how close a day gets to memory_max. It covers every child of this run
+    so far, so with several days in one run it is the peak over those days. None on Windows.
+    """
+    if resource is None:
+        return None
+    # ru_maxrss is in kilobytes on Linux
+    return round(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / (1024 * 1024), 2)
+
+
 def register_volcano(site, paths, env, log_file):
     """If the site file has a volcano (name, lat, lon, altitude), make sure pyplis knows it without going online."""
     volcano = site.get('volcano')
@@ -390,8 +407,12 @@ def process_day(site, raw_dir, date, paths):
         shutil.copy2(config_file, results_dir / 'run_config.yml')
 
     shutil.rmtree(work_dir)
-    return {'files': n_files, 'doas_rows': doas_rows, 'emission_files': n_emission_files,
-            'rows_line0': rows_line0}
+    result = {'files': n_files, 'doas_rows': doas_rows, 'emission_files': n_emission_files,
+              'rows_line0': rows_line0}
+    peak_gb = peak_child_memory_gb()
+    if peak_gb is not None:
+        result['peak_memory_gb'] = peak_gb
+    return result
 
 
 def site_extensions(site):

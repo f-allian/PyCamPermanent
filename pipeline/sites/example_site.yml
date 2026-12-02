@@ -1,5 +1,6 @@
 # Site file for pipeline/run_mvp.py. Copy to <root>/sites/<name>.yml on the server and edit.
-# Real site files hold server addresses: keep them on the server, not in the repo.
+# This is the only settings file: everything about a site is here.
+# Real site files hold server addresses: keep them on the server, not in the repo (git ignores them).
 # One file per site; run_mvp.py processes every enabled site in <root>/sites/.
 # Each day is processed in one go (doas, then pyplis) once it has finished recording.
 
