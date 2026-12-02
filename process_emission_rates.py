@@ -66,7 +66,7 @@ def setup_ifit_worker(config_path):
 
     if config is None:
         config = {}
-    required_keys = ['species_paths', 'dark_img_dir', 'ILS_path', 'ld_lookup_1', 'ld_lookup_2', 'spec_dir']
+    required_keys = ['species_paths', 'dark_spec_dir', 'ILS_path', 'ld_lookup_1', 'ld_lookup_2', 'spec_dir']
     missing_keys = [key for key in required_keys if key not in config]
     if missing_keys:
         sys.exit(f"ERROR: config {config_path} is missing required keys: {', '.join(missing_keys)}")
@@ -76,10 +76,11 @@ def setup_ifit_worker(config_path):
     ld_lookup_1 = PyplisWorker.expand_config_path(None, path=config['ld_lookup_1'], config_dir=Path(config_path).parent)
     ld_lookup_2 = PyplisWorker.expand_config_path(None, path=config['ld_lookup_2'], config_dir=Path(config_path).parent)
     spec_dir = PyplisWorker.expand_config_path(None, path=config['spec_dir'], config_dir=Path(config_path).parent)
-    dark_dir = PyplisWorker.expand_config_path(None, path=config['dark_img_dir'], config_dir=Path(config_path).parent)
+    # Dark spectra, not the camera's dark images (dark_img_dir); the GUI uses dark_spec_dir too (pycam/doas/cfg.py)
+    dark_dir = PyplisWorker.expand_config_path(None, path=config['dark_spec_dir'], config_dir=Path(config_path).parent)
 
     # Create ifit object
-    ifit_worker = IFitWorker(species=config['species_paths'], dark_dir=config['dark_img_dir'])
+    ifit_worker = IFitWorker(species=config['species_paths'], dark_dir=dark_dir)
     ifit_worker.load_ils(ils_path)  # Load ILS
     ifit_worker.load_ld_lookup(ld_lookup_1, fit_num=0)
     ifit_worker.load_ld_lookup(ld_lookup_2, fit_num=1)
@@ -88,6 +89,8 @@ def setup_ifit_worker(config_path):
     ifit_worker.load_dir(spec_dir, plot=False, process_first=False)  # Load spectra directory
     ifit_worker.get_wavelengths(config)
     ifit_worker.get_shift(config)
+    # Fit the ILS or use the ILS file, as the GUI does after loading a config (menu.py reload_config)
+    ifit_worker.set_ils_fit(config)
     ifit_worker.spec_dir = Path(spec_dir)
     return ifit_worker
 

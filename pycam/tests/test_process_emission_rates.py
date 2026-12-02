@@ -12,7 +12,7 @@ import yaml
 
 import process_emission_rates as per
 
-IFIT_KEYS = ['species_paths', 'dark_img_dir', 'ILS_path', 'ld_lookup_1', 'ld_lookup_2', 'spec_dir']
+IFIT_KEYS = ['species_paths', 'dark_spec_dir', 'ILS_path', 'ld_lookup_1', 'ld_lookup_2', 'spec_dir']
 
 
 def write_config(tmp_path, config):
@@ -24,7 +24,8 @@ def write_config(tmp_path, config):
 def full_ifit_config():
     return {
         'species_paths': {'SO2': {'path': 'SO2.txt', 'value': 1.0e16}},
-        'dark_img_dir': 'darks',
+        'dark_img_dir': 'dark_images',
+        'dark_spec_dir': 'dark_spectra',
         'ILS_path': 'ils.txt',
         'ld_lookup_1': 'ld1.npy',
         'ld_lookup_2': 'ld2.npy',
@@ -72,6 +73,42 @@ def test_ifit_valid_config_continues(tmp_path):
     # Relative paths in the config are resolved against the config's folder
     worker.load_ils.assert_called_once_with(str(tmp_path / 'ils.txt'))
     worker.load_dir.assert_called_once()
+
+
+def test_ifit_uses_dark_spectra_folder_not_dark_images(tmp_path):
+    # Issue #345: the dark spectra are in dark_spec_dir; dark_img_dir holds the camera's dark images
+    config_path = write_config(tmp_path, full_ifit_config())
+
+    with mock.patch.object(per, 'IFitWorker') as ifit_cls:
+        worker = per.setup_ifit_worker(str(config_path))
+
+    assert ifit_cls.call_args.kwargs['dark_dir'] == str(tmp_path / 'dark_spectra')
+    assert worker.dark_dir == str(tmp_path / 'dark_spectra')
+
+
+def test_ifit_missing_dark_spec_dir_exits(tmp_path):
+    config = full_ifit_config()
+    del config['dark_spec_dir']
+    config_path = write_config(tmp_path, config)
+
+    with mock.patch.object(per, 'IFitWorker'):
+        with pytest.raises(SystemExit) as exc:
+            per.setup_ifit_worker(str(config_path))
+
+    assert 'dark_spec_dir' in str(exc.value.code)
+
+
+def test_ifit_applies_include_ils_fit(tmp_path):
+    # Issue #346: the GUI calls set_ils_fit after loading a config; headless must too
+    config = full_ifit_config()
+    config['include_ils_fit'] = True
+    config_path = write_config(tmp_path, config)
+
+    with mock.patch.object(per, 'IFitWorker') as ifit_cls:
+        worker = per.setup_ifit_worker(str(config_path))
+
+    worker.set_ils_fit.assert_called_once()
+    assert worker.set_ils_fit.call_args.args[0]['include_ils_fit'] is True
 
 
 def test_pyplis_unloadable_config_exits_without_fallback(tmp_path):
