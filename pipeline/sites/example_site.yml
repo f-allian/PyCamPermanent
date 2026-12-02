@@ -27,6 +27,15 @@ overrides:
   # headless run. 500 x 5 s frame gap = 41.7 min for Reventador's 40 min (frame gap unverified).
   img_buff_size: 500
 
+# The volcano's summit position. pyplis needs it for the distance to the plume and otherwise
+# looks it up on NOAA's website during the run (the run fails if that site is down).
+# name must match volcano= in the camera geometry file (letter case does not matter).
+volcano:
+  name: Reventador
+  lat: -0.077
+  lon: -77.656
+  altitude: 3562              # metres
+
 extensions: [.png, .npy]      # files copied (the Pi's .json sidecars are not copied; whether PyCam needs them is unchecked)
 
 # When is a day finished? Its newest file must be older than quiet_minutes. For today, the
@@ -34,6 +43,12 @@ extensions: [.png, .npy]      # files copied (the Pi's .json sidecars are not co
 # (e.g. the Pi restarting) does not start processing early. File times are taken as UTC.
 quiet_minutes: 60
 ready_after_utc: "17:15"      # Reventador records about 11:30 to 17:00 UTC
+
+# Optional: only copy and process these UTC hours (hour folders on the Pi), e.g. to limit how
+# much data leaves a site with a metered or capped connection. Leave out for the whole day.
+# With [11, 12] Reventador gives about 11:30 to 12:59 (about 0.45 GB instead of 1.7 GB a day);
+# ready_after_utc can then be set to just after the last hour, e.g. "13:15".
+# hours: [11, 12]
 
 min_minutes: 45               # days with less data are marked .skipped (calibration needs 40 min)
 lookback_days: 3              # today and the 2 days before; the Pi keeps about 5 days

@@ -9,7 +9,8 @@ process_emission_rates.py (doas, then pyplis) once, checks the output and writes
 dashboard JSON for that day. See pipeline/sites/example_site.yml for the site settings.
 
 A day counts as finished when its newest file is older than quiet_minutes and, for today,
-the clock is past ready_after_utc (if set). Running once over the whole day means the
+the clock is past ready_after_utc (if set). With the hours setting (e.g. [11, 12]) only those
+UTC hours are copied and processed, to limit how much data leaves the instrument. Running once over the whole day means the
 calibration window is only needed once, and PyCam fills in the start of the day from its
 buffer after calibrating.
 
@@ -55,7 +56,7 @@ from pathlib import Path
 import pandas as pd
 import yaml
 
-from sources import SourceError, make_source
+from sources import SourceError, hour_names, make_source
 from web_data import build_day, publish_day, write_day
 
 # Config keys that hold file or folder paths (same list as path_params in so2_camera_processor.py)
@@ -65,6 +66,21 @@ PATH_KEYS = ['img_dir', 'dark_img_dir', 'transfer_dir', 'spec_dir', 'dark_spec_d
 
 # These point at the raw data and are set to the day's work folder for every run
 DATA_KEYS = ['img_dir', 'spec_dir', 'transfer_dir']
+
+# pyplis needs the volcano's position (for the distance to the plume). For volcanoes not in its
+# own list it asks NOAA's website at run time, and the run stops if that site is down. This adds
+# the site's volcano to pyplis's local list first (run with the PyCam python). An existing entry
+# is left alone.
+REGISTER_VOLCANO = """
+import sys
+import pyplis.inout as io
+name, lat, lon, altitude = sys.argv[1:5]
+if name.lower() in [known.lower() for known in io.get_source_ids()]:
+    print(f"volcano {name} is already in pyplis's list")
+else:
+    io.save_default_source({'name': name, 'lat': lat, 'lon': lon, 'altitude': altitude})
+    print(f"volcano {name} added to pyplis's list")
+"""
 
 STEP_TIMEOUT = 4 * 60 * 60   # seconds allowed for one doas or pyplis run
 STALE_LOCK_HOURS = 12        # a lock older than this is left over from a crashed run
@@ -253,6 +269,16 @@ def run_pycam(args, code_dir, env, log_file, step, memory_max=None):
         raise ProcessingError(f"{step} exited with code {result.returncode} (see log)")
 
 
+def register_volcano(site, paths, env, log_file):
+    """If the site file has a volcano (name, lat, lon, altitude), make sure pyplis knows it without going online."""
+    volcano = site.get('volcano')
+    if not volcano:
+        return
+    args = [paths['python'], '-c', REGISTER_VOLCANO, str(volcano['name']), str(volcano['lat']),
+            str(volcano['lon']), str(volcano['altitude'])]
+    run_pycam(args, paths['code'], env, log_file, 'register volcano')
+
+
 def newest_folder(parent, prefix):
     folders = sorted(p for p in parent.glob(prefix + '*') if p.is_dir())
     if not folders:
@@ -306,7 +332,7 @@ def copy_day(site, source, date, paths):
     for old in raw_dir.glob('Processed_*'):
         if old.is_dir():
             shutil.rmtree(old)
-    source.fetch_day(date, raw_dir, site_extensions(site))
+    source.fetch_day(date, raw_dir, site_extensions(site), site_hours(site))
     return raw_dir
 
 
@@ -342,6 +368,7 @@ def process_day(site, raw_dir, date, paths):
         with open(config_file, 'w') as f:
             yaml.safe_dump(build_run_config(site, raw_dir, paths['code']), f, sort_keys=False)
 
+        register_volcano(site, paths, env, log_file)
         run_pycam([python, script, 'doas', '--config_path', str(config_file)],
                   paths['code'], env, log_file, 'doas', memory_max)
         doas_dir = newest_folder(raw_dir, 'Processed_spec_')
@@ -369,6 +396,24 @@ def process_day(site, raw_dir, date, paths):
 
 def site_extensions(site):
     return [ext.lower() for ext in site.get('extensions', ['.png', '.npy'])]
+
+
+def site_hours(site):
+    """The UTC hours to copy and process (e.g. ['11', '12']), or None for the whole day."""
+    return hour_names(site.get('hours'))
+
+
+def check_hours(site):
+    """Returns an error message if the hours setting is not a list of whole hours 0 to 23."""
+    hours = site.get('hours')
+    if hours is None:
+        return None
+    if not isinstance(hours, list) or not hours:
+        return f"hours must be a list of UTC hours, e.g. [11, 12], got {hours!r}"
+    for hour in hours:
+        if not isinstance(hour, int) or not 0 <= hour <= 23:
+            return f"hours must be whole numbers from 0 to 23, got {hour!r}"
+    return None
 
 
 def dates_to_check(site, date_arg):
@@ -408,6 +453,15 @@ def run_site(site, paths, args):
     extensions = site_extensions(site)
 
     problem = check_disk(root, site.get('min_free_gb', 10))
+    if problem is None:
+        problem = check_hours(site)
+    volcano = site.get('volcano')
+    if problem is None and volcano is not None:
+        if not isinstance(volcano, dict):
+            volcano = {}
+        missing = [key for key in ['name', 'lat', 'lon', 'altitude'] if key not in volcano]
+        if missing:
+            problem = f"volcano needs name, lat, lon and altitude (missing: {', '.join(missing)})"
     if problem is None and site.get('ready_after_utc') is not None:
         try:
             parse_utc_time(site['ready_after_utc'])
@@ -435,7 +489,7 @@ def run_site(site, paths, args):
             continue
 
         try:
-            times = file_times(source.list_day_files(date), extensions)
+            times = file_times(source.list_day_files(date, site_hours(site)), extensions)
         except SourceError as e:
             log(f"[{name}] cannot list {date}: {e}")
             continue

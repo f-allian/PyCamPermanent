@@ -32,6 +32,21 @@ def is_hour_name(name):
     return re.fullmatch(r'\d{2}', name) is not None
 
 
+def hour_names(hours):
+    """Turn a site's hours setting (e.g. [11, 12]) into folder names ['11', '12']. None means all hours."""
+    if hours is None:
+        return None
+    return [f"{int(hour):02d}" for hour in hours]
+
+
+def file_hour(name):
+    """The hour in a data file name (YYYY-MM-DDTHHMMSS...), or None if the name has no time."""
+    match = re.match(r'^\d{4}-\d{2}-\d{2}T(\d{2})', name)
+    if match:
+        return match.group(1)
+    return None
+
+
 class LocalSource:
     def __init__(self, settings):
         self.day_path = settings['day_path']
@@ -43,8 +58,11 @@ class LocalSource:
         """Nothing to check for a local folder."""
         return None
 
-    def _day_files(self, date):
-        """All files of one day: those directly in the day folder and those in hour sub-folders."""
+    def _day_files(self, date, hours=None):
+        """
+        All files of one day: those directly in the day folder and those in hour sub-folders.
+        With hours (e.g. ['11', '12']) only files from those hours, judged by the time in the file name.
+        """
         folder = Path(day_folder(self.day_path, date))
         if not folder.is_dir():
             return []
@@ -54,13 +72,15 @@ class LocalSource:
                 files.append(path)
             elif path.is_dir() and is_hour_name(path.name):
                 files.extend(p for p in path.iterdir() if p.is_file())
+        if hours is not None:
+            files = [p for p in files if file_hour(p.name) in hours]
         return files
 
-    def list_day_files(self, date):
-        return sorted(p.name for p in self._day_files(date))
+    def list_day_files(self, date, hours=None):
+        return sorted(p.name for p in self._day_files(date, hours))
 
-    def fetch_day(self, date, dest, extensions):
-        for path in self._day_files(date):
+    def fetch_day(self, date, dest, extensions, hours=None):
+        for path in self._day_files(date, hours):
             if path.suffix.lower() not in extensions:
                 continue
             target = dest / path.name
@@ -96,20 +116,46 @@ class SshSource:
             return f"rsync is not installed on {self.host}"
         return None
 
-    def list_day_files(self, date):
-        """Names of the files in the day's hour sub-folders. A missing day folder gives an empty list."""
+    def list_day_files(self, date, hours=None):
+        """
+        Names of the files in the day's hour sub-folders (only the given hours, if set).
+        A missing day folder gives an empty list.
+        """
         folder = day_folder(self.day_path, date)
-        command = (f"if [ -d '{folder}' ]; then "
-                   f"find '{folder}' -mindepth 2 -maxdepth 2 -type f -printf '%f\\n'; fi")
+        if hours is None:
+            command = (f"if [ -d '{folder}' ]; then "
+                       f"find '{folder}' -mindepth 2 -maxdepth 2 -type f -printf '%f\\n'; fi")
+        else:
+            command = (f"for h in {' '.join(hours)}; do if [ -d '{folder}'/$h ]; then "
+                       f"find '{folder}'/$h -maxdepth 1 -type f -printf '%f\\n'; fi; done")
         result = self._ssh(command)
         if result.returncode != 0:
             raise SourceError(f"listing {folder} failed: {result.stderr.strip()}")
         return sorted(line.strip() for line in result.stdout.splitlines() if line.strip())
 
-    def fetch_day(self, date, dest, extensions):
-        """Copy every hour sub-folder of the day into dest. rsync carries on where an earlier copy stopped."""
-        # The */ is expanded on the Pi, so the files of all hour folders land in one folder here
-        remote = f"{self.host}:{day_folder(self.day_path, date)}/*/"
+    def fetch_day(self, date, dest, extensions, hours=None):
+        """
+        Copy the day's hour sub-folders (only the given hours, if set) into dest.
+        rsync carries on where an earlier copy stopped.
+        """
+        folder = day_folder(self.day_path, date)
+        if hours is None:
+            # The */ is expanded on the Pi, so the files of all hour folders land in one folder here
+            self._rsync(f"{self.host}:{folder}/*/", dest, extensions)
+            return
+        existing = set(self.list_hour_folders(date))
+        for hour in hours:
+            if hour in existing:
+                self._rsync(f"{self.host}:{folder}/{hour}/", dest, extensions)
+
+    def list_hour_folders(self, date):
+        folder = day_folder(self.day_path, date)
+        result = self._ssh(f"if [ -d '{folder}' ]; then ls -1 '{folder}'; fi")
+        if result.returncode != 0:
+            raise SourceError(f"listing {folder} failed: {result.stderr.strip()}")
+        return [name.strip() for name in result.stdout.splitlines() if is_hour_name(name.strip())]
+
+    def _rsync(self, remote, dest, extensions):
         cmd = ['rsync', '-a', '--partial', '-e', 'ssh -o BatchMode=yes -o ConnectTimeout=30']
         if self.bwlimit:
             cmd.append(f'--bwlimit={self.bwlimit}')

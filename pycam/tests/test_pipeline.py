@@ -86,6 +86,7 @@ class FakeSource:
         self.problem = problem
         self.copy_error = copy_error   # message for a SourceError raised by fetch_day
         self.fetched = []
+        self.hours_asked = []          # the hours setting passed to each call
 
     def describe(self):
         return 'fake source'
@@ -93,12 +94,17 @@ class FakeSource:
     def check(self):
         return self.problem
 
-    def list_day_files(self, date):
+    def list_day_files(self, date, hours=None):
+        self.hours_asked.append(hours)
         if date not in self.days:
             return []
-        return image_names(date, *self.days[date])
+        names = image_names(date, *self.days[date])
+        if hours is not None:
+            names = [n for n in names if n[11:13] in hours]
+        return names
 
-    def fetch_day(self, date, dest, extensions):
+    def fetch_day(self, date, dest, extensions, hours=None):
+        self.hours_asked.append(hours)
         self.fetched.append(date)
         if self.copy_error:
             raise run_mvp.SourceError(self.copy_error)
@@ -332,6 +338,54 @@ def test_failed_day_keeps_its_raw_copy(pipeline_root, monkeypatch):
     assert (paths['root'] / 'work' / 'testsite' / '2026-11-24' / 'raw' / 'image.png').exists()
 
 
+def test_hours_setting_limits_listing_and_copying(pipeline_root, monkeypatch):
+    site, paths, processed = pipeline_root
+    site['hours'] = [11, 12]
+    site['quiet_minutes'] = 60
+    # At 14:10 the day is still recording, but hours 11 and 12 are finished
+    monkeypatch.setattr(run_mvp, 'now_utc', lambda: datetime.datetime(2026, 11, 24, 14, 10))
+    source = FakeSource({DATE: ('11:30', '17:00')})
+    use_source(monkeypatch, source)
+
+    run_mvp.run_site(site, paths, make_args(date='2026-11-24'))
+
+    assert processed == [DATE]
+    assert source.hours_asked == [['11', '12'], ['11', '12']]
+
+
+def test_hours_setting_too_little_data_is_skipped(pipeline_root, monkeypatch):
+    site, paths, processed = pipeline_root
+    site['hours'] = [11]   # 11:30 to 11:55 only
+    use_source(monkeypatch, FakeSource({DATE: ('11:30', '17:00')}))
+
+    run_mvp.run_site(site, paths, make_args(date='2026-11-24'))
+
+    assert processed == []
+    assert state(paths, '2026-11-24.skipped').exists()
+
+
+@pytest.mark.parametrize('hours', [[], '11', [24], [11.5]])
+def test_bad_hours_setting_skips_the_site(pipeline_root, monkeypatch, hours):
+    site, paths, processed = pipeline_root
+    site['hours'] = hours
+    use_source(monkeypatch, FakeSource({DATE: ('11:30', '17:00')}))
+
+    run_mvp.run_site(site, paths, make_args(date='2026-11-24'))
+
+    assert processed == []
+    assert 'hours must be' in (paths['root'] / 'status.log').read_text()
+
+
+def test_without_hours_setting_the_whole_day_is_used(pipeline_root, monkeypatch):
+    site, paths, processed = pipeline_root
+    source = FakeSource({DATE: ('11:30', '17:00')})
+    use_source(monkeypatch, source)
+
+    run_mvp.run_site(site, paths, make_args(date='2026-11-24'))
+
+    assert source.hours_asked == [None, None]
+
+
 def test_reprocessed_day_is_published_again(pipeline_root, monkeypatch):
     site, paths, processed = pipeline_root
     use_source(monkeypatch, FakeSource({DATE: ('11:30', '17:00')}))
@@ -400,6 +454,68 @@ def test_data_minutes():
     assert run_mvp.data_minutes(run_mvp.file_times(['2026-11-24T120000_fltrA.png'], ['.png'])) == 0
 
 
+# Volcano position
+
+def make_fake_pyplis(folder, known):
+    """A stand-in pyplis package whose source list is a text file, one name per line."""
+    package = folder / 'pyplis'
+    package.mkdir(parents=True)
+    (package / '__init__.py').write_text('')
+    (folder / 'sources.txt').write_text('\n'.join(known))
+    (package / 'inout.py').write_text(
+        "from pathlib import Path\n"
+        f"LIST = Path(r'{folder / 'sources.txt'}')\n"
+        "def get_source_ids():\n"
+        "    return [n for n in LIST.read_text().splitlines() if n]\n"
+        "def save_default_source(info):\n"
+        "    LIST.write_text(LIST.read_text() + '\\n' + info['name'])\n"
+        "    (LIST.parent / 'saved.txt').write_text(repr(info))\n")
+
+
+def register(tmp_path, site, known):
+    make_fake_pyplis(tmp_path / 'fake', known)
+    env = dict(os.environ, PYTHONPATH=str(tmp_path / 'fake'))
+    paths = {'python': sys.executable, 'code': tmp_path}
+    log_path = tmp_path / 'log.txt'
+    with open(log_path, 'w') as log_file:
+        run_mvp.register_volcano(site, paths, env, log_file)
+    return log_path.read_text()
+
+
+def test_volcano_is_added_to_pyplis(tmp_path):
+    site = {'volcano': {'name': 'Lastarria', 'lat': -25.168, 'lon': -68.507, 'altitude': 5706}}
+
+    log = register(tmp_path, site, ['Etna', 'Lascar'])
+
+    assert 'added' in log
+    saved = (tmp_path / 'fake' / 'saved.txt').read_text()
+    assert "'name': 'Lastarria'" in saved and "'lat': '-25.168'" in saved and "'altitude': '5706'" in saved
+
+
+def test_known_volcano_is_left_alone(tmp_path):
+    site = {'volcano': {'name': 'lascar', 'lat': 0, 'lon': 0, 'altitude': 0}}
+
+    log = register(tmp_path, site, ['Etna', 'Lascar'])
+
+    assert 'already' in log
+    assert not (tmp_path / 'fake' / 'saved.txt').exists()
+
+
+def test_no_volcano_in_site_file_does_nothing(tmp_path):
+    assert register(tmp_path, {}, ['Etna']) == ''
+
+
+def test_incomplete_volcano_skips_the_site(pipeline_root, monkeypatch):
+    site, paths, processed = pipeline_root
+    site['volcano'] = {'name': 'Lastarria', 'lat': -25.168}
+    use_source(monkeypatch, FakeSource({DATE: ('11:30', '17:00')}))
+
+    run_mvp.run_site(site, paths, make_args(date='2026-11-24'))
+
+    assert processed == []
+    assert 'missing: lon, altitude' in (paths['root'] / 'status.log').read_text()
+
+
 # Sources
 
 def test_local_source_lists_and_copies_a_whole_day(tmp_path):
@@ -422,6 +538,22 @@ def test_local_source_lists_and_copies_a_whole_day(tmp_path):
     assert sorted(p.name for p in dest.iterdir()) == ['2026-11-24T120000_a.png', '2026-11-24T130000_b.npy',
                                                       '2026-11-24T140000_d.png']
     assert source.list_day_files(datetime.date(2026, 11, 25)) == []
+
+
+def test_local_source_hours_filter(tmp_path):
+    day = tmp_path / '2026-11-24'
+    (day / '11').mkdir(parents=True)
+    (day / '11' / '2026-11-24T113000_a.png').write_text('x')
+    (day / '2026-11-24T124500_b.png').write_text('x')     # flat archive layout
+    (day / '2026-11-24T130000_c.png').write_text('x')
+    source = run_mvp.make_source({'type': 'local', 'day_path': str(tmp_path / '{date}')})
+    dest = tmp_path / 'raw'
+    dest.mkdir()
+
+    source.fetch_day(DATE, dest, ['.png'], ['11', '12'])
+
+    assert source.list_day_files(DATE, ['11', '12']) == ['2026-11-24T113000_a.png', '2026-11-24T124500_b.png']
+    assert sorted(p.name for p in dest.iterdir()) == ['2026-11-24T113000_a.png', '2026-11-24T124500_b.png']
 
 
 def test_copy_day_removes_old_doas_output_but_keeps_raw_files(tmp_path):
